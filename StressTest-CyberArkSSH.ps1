@@ -314,6 +314,64 @@ function New-LocalKeyPair {
 }
 #endregion
 
+#region ----------------------------------------------------------- Rotation measurement
+function Get-RotationBaseline {
+    <#  Capture the current key fingerprint of an account on every server location.  #>
+    param([string]$Name)
+    $bl = @{}
+    if ($VerifyOnServers -and $sshReady) {
+        $bl[$primary.Address] = Get-RemoteKeyFingerprint -Session $sshSessions[$primary.Address] -Path "/home/$Name/.ssh/authorized_keys"
+        foreach ($d in $deps) { $bl[$d.Address] = Get-RemoteKeyFingerprint -Session $sshSessions[$d.Address] -Path "$DepPrivKeyDir/$Name" -Private }
+    }
+    return $bl
+}
+
+function Wait-RotationComplete {
+    <#  Poll ONE account until the vault reports done AND every server shows a new
+        fingerprint (or timeout). Returns the measured record.  #>
+    param([hashtable]$Target)   # keys: Name, Id, Baseline, Start
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $vaultDone = $null; $vaultFailed = $false; $serverDone = @{}
+    while ((Get-Date) -lt $deadline) {
+        if (-not $vaultDone) {
+            $acct = Get-CaAccountById -AccountId $Target.Id
+            $st = "$($acct.secretManagement.status)".ToLower()
+            if ($st -eq 'success') { $vaultDone = Get-Date }
+            elseif ($st -like '*fail*') { $vaultDone = Get-Date; $vaultFailed = $true }
+        }
+        if ($VerifyOnServers -and $sshReady) {
+            foreach ($srvAddr in @($Target.Baseline.Keys)) {
+                if ($serverDone[$srvAddr]) { continue }
+                $isPriv = ($srvAddr -ne $primary.Address)
+                $path = if ($isPriv) { "$DepPrivKeyDir/$($Target.Name)" } else { "/home/$($Target.Name)/.ssh/authorized_keys" }
+                $fp = if ($isPriv) { Get-RemoteKeyFingerprint -Session $sshSessions[$srvAddr] -Path $path -Private } else { Get-RemoteKeyFingerprint -Session $sshSessions[$srvAddr] -Path $path }
+                if ($fp -and $fp -ne $Target.Baseline[$srvAddr]) { $serverDone[$srvAddr] = Get-Date }
+            }
+        }
+        $allServers = (-not ($VerifyOnServers -and $sshReady)) -or (@($Target.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0)
+        if ($vaultDone -and $allServers) { break }
+        Start-Sleep -Seconds $PollIntervalSec
+    }
+    $rec = [ordered]@{
+        Account      = $Target.Name
+        AccountId    = $Target.Id
+        Started      = $Target.Start.ToString('o')
+        VaultStatus  = if ($vaultFailed) { 'failure' } elseif ($vaultDone) { 'success' } else { 'timeout' }
+        VaultSeconds = if ($vaultDone) { [math]::Round(($vaultDone - $Target.Start).TotalSeconds, 1) } else { $null }
+    }
+    $maxServer = $null
+    foreach ($srvAddr in @($Target.Baseline.Keys)) {
+        $done = $serverDone[$srvAddr]
+        $rec["Srv_${srvAddr}_sec"] = if ($done) { [math]::Round(($done - $Target.Start).TotalSeconds, 1) } else { $null }
+        if ($done -and (($null -eq $maxServer) -or ($done -gt $maxServer))) { $maxServer = $done }
+    }
+    $endToEnd = if ($VerifyOnServers -and $sshReady) { $maxServer } else { $vaultDone }
+    $rec['EndToEndSeconds'] = if ($endToEnd) { [math]::Round(($endToEnd - $Target.Start).TotalSeconds, 1) } else { $null }
+    $rec['PropagatedAll']   = if ($VerifyOnServers -and $sshReady) { (@($Target.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0) } else { 'n/a' }
+    return [pscustomobject]$rec
+}
+#endregion
+
 # =====================================================================================
 # ===============================  MAIN  ==============================================
 # =====================================================================================
@@ -471,72 +529,38 @@ try {
             LogWhatIf "for each account: POST /Accounts/{id}/Change (ChangeEntireGroup=$ChangeEntireGroup), then poll vault status + the real key files on every server until all reflect the new key, timing each step"
         }
         else {
-            # Pre-change fingerprints (baseline) per account, per server location
-            $targets = @()  # list of @{ Name; Id; Baseline=@{server->fp} }
-            foreach ($kv in $onboarded.GetEnumerator()) {
-                $name = $kv.Key; $id = $kv.Value
-                $baseline = @{}
-                if ($VerifyOnServers -and $sshReady) {
-                    $baseline[$primary.Address] = Get-RemoteKeyFingerprint -Session $sshSessions[$primary.Address] -Path "/home/$name/.ssh/authorized_keys"
-                    foreach ($d in $deps) { $baseline[$d.Address] = Get-RemoteKeyFingerprint -Session $sshSessions[$d.Address] -Path "$DepPrivKeyDir/$name" -Private }
-                }
-                $targets += @{ Name = $name; Id = $id; Baseline = $baseline }
-            }
-
-            # Trigger changes
             $t0all = Get-Date
-            foreach ($t in $targets) {
-                $t.Start = Get-Date
-                try { Invoke-CaChange -AccountId $t.Id | Out-Null; LogDebug "change triggered for $($t.Name)" }
-                catch { Log "  [!] change trigger failed for $($t.Name): $($_.Exception.Message)" Red; $t.Failed = $true }
-            }
+            $order = @($onboarded.GetEnumerator() | Sort-Object Name)   # stable, by account name
 
-            # Poll each target until the vault says success AND every server shows a new fingerprint
-            foreach ($t in $targets) {
-                if ($t.Failed) { continue }
-                $deadline = (Get-Date).AddSeconds($TimeoutSec)
-                $vaultDone = $null; $serverDone = @{}
-                while ((Get-Date) -lt $deadline) {
-                    if (-not $vaultDone) {
-                        $acct = Get-CaAccountById -AccountId $t.Id
-                        $st = "$($acct.secretManagement.status)".ToLower()
-                        if ($st -eq 'success') { $vaultDone = Get-Date }
-                        elseif ($st -eq 'failure' -or $st -like '*fail*') { $t.VaultError = $acct.secretManagement.lastReconciledTime; $vaultDone = Get-Date; $t.VaultFailed = $true }
-                    }
-                    if ($VerifyOnServers -and $sshReady) {
-                        foreach ($srvAddr in $t.Baseline.Keys) {
-                            if ($serverDone[$srvAddr]) { continue }
-                            $path = if ($srvAddr -eq $primary.Address) { "/home/$($t.Name)/.ssh/authorized_keys" } else { "$DepPrivKeyDir/$($t.Name)" }
-                            $isPriv = ($srvAddr -ne $primary.Address)
-                            $fp = if ($isPriv) { Get-RemoteKeyFingerprint -Session $sshSessions[$srvAddr] -Path $path -Private } else { Get-RemoteKeyFingerprint -Session $sshSessions[$srvAddr] -Path $path }
-                            if ($fp -and $fp -ne $t.Baseline[$srvAddr]) { $serverDone[$srvAddr] = Get-Date }
-                        }
-                    }
-                    $allServers = (-not ($VerifyOnServers -and $sshReady)) -or (@($t.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0)
-                    if ($vaultDone -and $allServers) { break }
-                    Start-Sleep -Seconds $PollIntervalSec
+            if ($RotateMode -eq 'Sequential') {
+                Log "  Sequential: one account at a time (trigger -> wait full propagation -> next)" DarkCyan
+                foreach ($kv in $order) {
+                    $target = @{ Name = $kv.Key; Id = $kv.Value }
+                    $target.Baseline = Get-RotationBaseline -Name $target.Name   # baseline right before trigger
+                    $target.Start = Get-Date
+                    try { Invoke-CaChange -AccountId $target.Id | Out-Null; LogDebug "change triggered for $($target.Name)" }
+                    catch { Log "  [!] change trigger failed for $($target.Name): $($_.Exception.Message)" Red; continue }
+                    $rec = Wait-RotationComplete -Target $target
+                    $results.Add($rec)
+                    Log ("  {0}: vault={1}s end-to-end={2}s propagated={3}" -f $rec.Account, $rec.VaultSeconds, $rec.EndToEndSeconds, $rec.PropagatedAll) Green
                 }
-                # record metrics for this account
-                $rec = [ordered]@{
-                    Account       = $t.Name
-                    AccountId     = $t.Id
-                    Started       = $t.Start.ToString('o')
-                    VaultStatus   = if ($t.VaultFailed) { 'failure' } elseif ($vaultDone) { 'success' } else { 'timeout' }
-                    VaultSeconds  = if ($vaultDone) { [math]::Round(($vaultDone - $t.Start).TotalSeconds, 1) } else { $null }
-                }
-                $maxServer = $null
-                foreach ($srvAddr in $t.Baseline.Keys) {
-                    $done = $serverDone[$srvAddr]
-                    $rec["Srv_${srvAddr}_sec"] = if ($done) { [math]::Round(($done - $t.Start).TotalSeconds, 1) } else { $null }
-                    if ($done -and (($null -eq $maxServer) -or ($done -gt $maxServer))) { $maxServer = $done }
-                }
-                $endToEnd = if ($VerifyOnServers -and $sshReady) { $maxServer } else { $vaultDone }
-                $rec['EndToEndSeconds'] = if ($endToEnd) { [math]::Round(($endToEnd - $t.Start).TotalSeconds, 1) } else { $null }
-                $rec['PropagatedAll']   = if ($VerifyOnServers -and $sshReady) { (@($t.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0) } else { 'n/a' }
-                $results.Add([pscustomobject]$rec)
-                Log ("  {0}: vault={1}s end-to-end={2}s" -f $t.Name, $rec.VaultSeconds, $rec.EndToEndSeconds) Green
             }
-            $rec = $null
+            else {
+                Log "  Burst: trigger all changes, then measure each" DarkCyan
+                $targets = @()
+                foreach ($kv in $order) { $targets += @{ Name = $kv.Key; Id = $kv.Value; Baseline = (Get-RotationBaseline -Name $kv.Key) } }
+                foreach ($target in $targets) {
+                    $target.Start = Get-Date
+                    try { Invoke-CaChange -AccountId $target.Id | Out-Null; LogDebug "change triggered for $($target.Name)" }
+                    catch { Log "  [!] change trigger failed for $($target.Name): $($_.Exception.Message)" Red; $target.Failed = $true }
+                }
+                foreach ($target in $targets) {
+                    if ($target.Failed) { continue }
+                    $rec = Wait-RotationComplete -Target $target
+                    $results.Add($rec)
+                    Log ("  {0}: vault={1}s end-to-end={2}s propagated={3}" -f $rec.Account, $rec.VaultSeconds, $rec.EndToEndSeconds, $rec.PropagatedAll) Green
+                }
+            }
             Log ("Phase 4 done in {0}s total." -f [math]::Round(((Get-Date) - $t0all).TotalSeconds, 1)) Green
         }
     }
