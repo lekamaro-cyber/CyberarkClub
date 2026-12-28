@@ -103,6 +103,18 @@ $PollIntervalSec = 5                   # how often to check vault status + key f
 $TimeoutSec      = 900                 # give up on one account after this long
 $VerifyOnServers = $true               # SSH-verify the real key files changed (ground truth)
 
+# --- Measurement depth ---
+$RepeatCount   = 3                     # rotations per account (for stable averages). 1 = single pass
+$WarmupRuns    = 1                     # first N runs per account excluded from the averages (cold CPM queue)
+$Operations    = @('Change')           # subset of 'Change','Verify','Reconcile' to measure, in order
+$FunctionalTest = $true                # after a Change/Reconcile, SSH-login with the new key to prove it works
+$SplitQueueVsChange = $true            # approximate CPM queue-wait vs actual-change via status transitions
+
+# --- Robustness ---
+$PreFlight   = $true                   # pre-flight checks (PVWA / safe / platform / SSH / DNS) before anything
+$StateFile   = "$OutputDir\state_$AccountPrefix.json"   # checkpoint for resume / idempotence
+$CleanupMode = 'Created'               # 'Created' = only what this run tracked | 'ByPrefix' = everything matching $AccountPrefix (even after a crash)
+
 # --- Output ---
 $OutputDir = "$PSScriptRoot\Output"
 $ResultsCsv = "$OutputDir\StressTest_SSH_$(Get-Date -Format 'yyyy-MM-dd_HHmmss').csv"
@@ -232,11 +244,37 @@ function Add-CaSshKeyAccount {
     return Invoke-PvwaRequest -Url "$ApiBase/Accounts" -Method Post -Body $body
 }
 
-function Invoke-CaChange {
-    <#  Trigger a CPM credential change (optionally the whole dependency group).  #>
-    param([string]$AccountId)
-    $body = @{ ChangeEntireGroup = [bool]$ChangeEntireGroup }
-    return Invoke-PvwaRequest -Url "$ApiBase/Accounts/$AccountId/Change" -Method Post -Body $body
+function Invoke-CaOperation {
+    <#  Trigger a CPM operation: 'Change' | 'Verify' | 'Reconcile'.  #>
+    param([string]$AccountId, [string]$Operation)
+    switch ($Operation) {
+        'Change'    { return Invoke-PvwaRequest -Url "$ApiBase/Accounts/$AccountId/Change"    -Method Post -Body @{ ChangeEntireGroup = [bool]$ChangeEntireGroup } }
+        'Verify'    { return Invoke-PvwaRequest -Url "$ApiBase/Accounts/$AccountId/Verify"     -Method Post -Body @{} }
+        'Reconcile' { return Invoke-PvwaRequest -Url "$ApiBase/Accounts/$AccountId/Reconcile"  -Method Post -Body @{} }
+        default     { throw "Unknown operation '$Operation'" }
+    }
+}
+
+function Test-CaSafeExists {
+    param([string]$SafeName)
+    try { Invoke-PvwaRequest -Url "$ApiBase/Safes/$([uri]::EscapeDataString($SafeName))" | Out-Null; return $true } catch { return $false }
+}
+
+function Test-CaPlatformExists {
+    param([string]$Id)
+    try { Invoke-PvwaRequest -Url "$ApiBase/Platforms/$([uri]::EscapeDataString($Id))" | Out-Null; return $true }
+    catch {
+        # Fallback: some versions restrict GET by id; list and match
+        try { $r = Invoke-PvwaRequest -Url "$ApiBase/Platforms?search=$([uri]::EscapeDataString($Id))"; return [bool]($r.Platforms | Where-Object { $_.general.id -eq $Id -or $_.PlatformID -eq $Id }) } catch { return $false }
+    }
+}
+
+function Find-CaAccountsByPrefix {
+    <#  All accounts in a safe whose userName or name starts with a prefix.  #>
+    param([string]$SafeName, [string]$Prefix)
+    $q = "search=$([uri]::EscapeDataString($Prefix))&searchType=contains&filter=safeName%20eq%20$([uri]::EscapeDataString($SafeName))&limit=1000"
+    $resp = Invoke-PvwaRequest -Url "$ApiBase/Accounts?$q"
+    return @($resp.value | Where-Object { ($_.userName -like "$Prefix*") -or ($_.name -like "$Prefix*") })
 }
 
 function Get-CaAccountById {
@@ -283,6 +321,15 @@ function Write-RemoteFile {
     if ($Owner) { [void](Invoke-Ssh $Session "chown $Owner '$Path'") }
 }
 
+function Test-SshLoginFromDep {
+    <#  From a dependency server (root, which holds the account's private key copy),
+        try to SSH into the account on the primary with that key. True = key works.  #>
+    param($DepSession, [string]$KeyPath, [string]$User, [string]$PrimaryAddr, [int]$Port = 22)
+    $cmd = "ssh -i '$KeyPath' -p $Port -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null $User@$PrimaryAddr 'echo LOGIN_OK' 2>/dev/null"
+    $out = Invoke-Ssh $DepSession $cmd 40
+    return ($out -match 'LOGIN_OK')
+}
+
 function Get-RemoteKeyFingerprint {
     <#  Fingerprint of a key file on a server. Works for a private OR public key.
         Returns '' if the file is missing/unreadable.  #>
@@ -326,20 +373,53 @@ function Get-RotationBaseline {
     return $bl
 }
 
+function Get-LastModEpoch {
+    param($Acct)
+    $v = $Acct.secretManagement.lastModifiedTime
+    if ($null -eq $v) { return 0 }
+    try { return [double]$v } catch { return 0 }
+}
+
+function Invoke-FailureDiagnostics {
+    <#  Best-effort: read the vault status detail + a server log snippet on failure.  #>
+    param([hashtable]$Target, $Acct)
+    $parts = @()
+    if ($Acct) { $parts += "vault.status=$($Acct.secretManagement.status)"; if ($Acct.secretManagement.lastModifiedTime) { $parts += "lastModified=$($Acct.secretManagement.lastModifiedTime)" } }
+    if ($sshReady -and $sshSessions[$primary.Address]) {
+        $log = Invoke-Ssh $sshSessions[$primary.Address] "grep -h '$($Target.Name)' /var/log/secure /var/log/auth.log 2>/dev/null | tail -n 3"
+        if ($log) { $parts += "log: $($log -replace '\s+', ' ')" }
+    }
+    return ($parts -join ' | ')
+}
+
 function Wait-RotationComplete {
-    <#  Poll ONE account until the vault reports done AND every server shows a new
-        fingerprint (or timeout). Returns the measured record.  #>
-    param([hashtable]$Target)   # keys: Name, Id, Baseline, Start
+    <#  Poll ONE account for ONE operation until the vault reports done AND (for a
+        Change/Reconcile) every server shows a new key fingerprint. Then optionally
+        prove the new key works (functional SSH login). Returns the measured record.
+        NOTE: the vault-side queue/change split is approximate (status transitions);
+        the server-side timings and the functional test are the ground truth.  #>
+    param([hashtable]$Target, [string]$Operation = 'Change')   # Target: Name,Id,Baseline,Start,PreStatus,PreLastMod
+    $expectKeyChange = @('Change', 'Reconcile') -contains $Operation
+    $useServers = ($VerifyOnServers -and $sshReady -and $expectKeyChange)
+    $preStatus  = "$($Target.PreStatus)".ToLower()
+    $preLastMod = [double]$Target.PreLastMod
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $vaultDone = $null; $vaultFailed = $false; $serverDone = @{}
+    $cpmPickup = $null; $failAcct = $null
     while ((Get-Date) -lt $deadline) {
         if (-not $vaultDone) {
             $acct = Get-CaAccountById -AccountId $Target.Id
             $st = "$($acct.secretManagement.status)".ToLower()
-            if ($st -eq 'success') { $vaultDone = Get-Date }
-            elseif ($st -like '*fail*') { $vaultDone = Get-Date; $vaultFailed = $true }
+            $lm = Get-LastModEpoch $acct
+            if ($SplitQueueVsChange -and (-not $cpmPickup) -and $st -and ($st -ne $preStatus)) { $cpmPickup = Get-Date }  # CPM dequeued it
+            if ($st -like '*fail*') { $vaultFailed = $true; $vaultDone = Get-Date; $failAcct = $acct }
+            elseif ($st -eq 'success') {
+                # success counts only once the secret truly changed (Change/Reconcile) or a transition was seen (Verify)
+                if ($expectKeyChange) { if ($lm -gt $preLastMod) { $vaultDone = Get-Date } }
+                elseif ($cpmPickup)   { $vaultDone = Get-Date }
+            }
         }
-        if ($VerifyOnServers -and $sshReady) {
+        if ($useServers) {
             foreach ($srvAddr in @($Target.Baseline.Keys)) {
                 if ($serverDone[$srvAddr]) { continue }
                 $isPriv = ($srvAddr -ne $primary.Address)
@@ -348,16 +428,33 @@ function Wait-RotationComplete {
                 if ($fp -and $fp -ne $Target.Baseline[$srvAddr]) { $serverDone[$srvAddr] = Get-Date }
             }
         }
-        $allServers = (-not ($VerifyOnServers -and $sshReady)) -or (@($Target.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0)
+        $allServers = (-not $useServers) -or (@($Target.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0)
         if ($vaultDone -and $allServers) { break }
         Start-Sleep -Seconds $PollIntervalSec
     }
+
+    # --- functional proof: can root on a dep server actually log in with the new key? ---
+    $functional = 'n/a'
+    if ($expectKeyChange -and $FunctionalTest -and $sshReady -and $vaultDone -and -not $vaultFailed) {
+        $allOk = $true
+        foreach ($d in $deps) {
+            $ok = Test-SshLoginFromDep -DepSession $sshSessions[$d.Address] -KeyPath "$DepPrivKeyDir/$($Target.Name)" -User $Target.Name -PrimaryAddr $primary.Address -Port $primary.SshPort
+            if (-not $ok) { $allOk = $false }
+        }
+        $functional = $allOk
+    }
+
     $rec = [ordered]@{
         Account      = $Target.Name
         AccountId    = $Target.Id
+        Operation    = $Operation
+        Iteration    = $Target.Iteration
+        IsWarmup     = [bool]$Target.IsWarmup
         Started      = $Target.Start.ToString('o')
         VaultStatus  = if ($vaultFailed) { 'failure' } elseif ($vaultDone) { 'success' } else { 'timeout' }
-        VaultSeconds = if ($vaultDone) { [math]::Round(($vaultDone - $Target.Start).TotalSeconds, 1) } else { $null }
+        QueueWaitSeconds = if ($cpmPickup) { [math]::Round(($cpmPickup - $Target.Start).TotalSeconds, 1) } else { $null }
+        ChangeSeconds    = if ($vaultDone -and $cpmPickup) { [math]::Round(($vaultDone - $cpmPickup).TotalSeconds, 1) } else { $null }
+        VaultSeconds     = if ($vaultDone) { [math]::Round(($vaultDone - $Target.Start).TotalSeconds, 1) } else { $null }
     }
     $maxServer = $null
     foreach ($srvAddr in @($Target.Baseline.Keys)) {
@@ -365,10 +462,79 @@ function Wait-RotationComplete {
         $rec["Srv_${srvAddr}_sec"] = if ($done) { [math]::Round(($done - $Target.Start).TotalSeconds, 1) } else { $null }
         if ($done -and (($null -eq $maxServer) -or ($done -gt $maxServer))) { $maxServer = $done }
     }
-    $endToEnd = if ($VerifyOnServers -and $sshReady) { $maxServer } else { $vaultDone }
+    $endToEnd = if ($useServers) { $maxServer } else { $vaultDone }
     $rec['EndToEndSeconds'] = if ($endToEnd) { [math]::Round(($endToEnd - $Target.Start).TotalSeconds, 1) } else { $null }
-    $rec['PropagatedAll']   = if ($VerifyOnServers -and $sshReady) { (@($Target.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0) } else { 'n/a' }
+    $rec['PropagatedAll']   = if ($useServers) { (@($Target.Baseline.Keys | Where-Object { -not $serverDone[$_] }).Count -eq 0) } else { 'n/a' }
+    $rec['FunctionalOK']    = $functional
+    $rec['Error']           = if ($vaultFailed -or (-not $vaultDone)) { Invoke-FailureDiagnostics -Target $Target -Acct $failAcct } else { $null }
     return [pscustomobject]$rec
+}
+
+function Start-OneRotation {
+    <#  Capture the baseline + pre-trigger vault state, then trigger the operation.  #>
+    param([hashtable]$Target, [string]$Operation)
+    $Target.Baseline = Get-RotationBaseline -Name $Target.Name
+    $pre = Get-CaAccountById -AccountId $Target.Id
+    $Target.PreStatus  = $pre.secretManagement.status
+    $Target.PreLastMod = Get-LastModEpoch $pre
+    $Target.Start = Get-Date
+    Invoke-CaOperation -AccountId $Target.Id -Operation $Operation | Out-Null
+    LogDebug "$Operation triggered for $($Target.Name) (iter $($Target.Iteration))"
+}
+#endregion
+
+#region ----------------------------------------------------------- Pre-flight & state
+function Invoke-PreFlight {
+    <#  Verify PVWA access, safe, platform, SSH sessions and DNS before doing work.  #>
+    LogStep "Pre-flight checks"
+    $ok = $true
+    Log "  [OK]   PVWA authenticated ($PvwaUrl)" Green
+    if ($DoOnboard -or $DoRotate -or $DoCleanup) {
+        if (Test-CaSafeExists -SafeName $Safe) { Log "  [OK]   safe '$Safe' exists" Green }
+        else { Log "  [FAIL] safe '$Safe' not found / not visible" Red; $ok = $false }
+    }
+    if ($DoOnboard) {
+        if (Test-CaPlatformExists -Id $PlatformId) { Log "  [OK]   platform '$PlatformId' exists" Green }
+        else { Log "  [WARN] platform '$PlatformId' not confirmed (continuing)" Yellow }
+    }
+    if ($DoOsSetup) {
+        if (Get-Command ssh-keygen -ErrorAction SilentlyContinue) { Log "  [OK]   ssh-keygen available" Green }
+        else { Log "  [FAIL] ssh-keygen not found (needed to generate keys)" Red; $ok = $false }
+    }
+    foreach ($srv in $Servers) {
+        try { [void][System.Net.Dns]::GetHostAddresses($srv.Address); Log "  [OK]   DNS resolves $($srv.Address)" Green }
+        catch { Log "  [WARN] DNS cannot resolve $($srv.Address)" Yellow }
+        if ($sshReady -and $sshSessions[$srv.Address]) {
+            if ((Invoke-Ssh $sshSessions[$srv.Address] "echo PING") -match 'PING') { Log "  [OK]   SSH works on $($srv.Address)" Green }
+            else { Log "  [FAIL] SSH not responding on $($srv.Address)" Red; $ok = $false }
+        }
+    }
+    if (-not $ok -and -not $DryRun) { throw "Pre-flight failed. Fix the [FAIL] items (or set `$PreFlight = `$false)." }
+    Log $(if ($ok) { "Pre-flight OK." } else { "Pre-flight: issues above (dry-run, not blocking)." }) $(if ($ok) { 'Green' } else { 'Yellow' })
+}
+
+function Import-State {
+    <#  Load the resume checkpoint (name -> CyberArk account id).  #>
+    if (Test-Path -LiteralPath $StateFile) {
+        try {
+            $j = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
+            $map = @{}
+            if ($j.Onboarded) { $j.Onboarded.PSObject.Properties | ForEach-Object { $map[$_.Name] = $_.Value } }
+            if ($map.Count) { Log "Resume: loaded $($map.Count) onboarded account(s) from $StateFile" DarkCyan }
+            return $map
+        }
+        catch { return @{} }
+    }
+    return @{}
+}
+
+function Save-State {
+    param([hashtable]$Onboarded)
+    try {
+        [pscustomobject]@{ Prefix = $AccountPrefix; Primary = $primary.Address; Safe = $Safe; Updated = (Get-Date).ToString('o'); Onboarded = $Onboarded } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+    }
+    catch { LogDebug "could not save state: $($_.Exception.Message)" }
 }
 #endregion
 
@@ -434,6 +600,8 @@ try {
         }
     }
 
+    if ($PreFlight) { Invoke-PreFlight }
+
     # ============================= PHASE 2: OS setup (users + keys over SSH) =============================
     if ($DoOsSetup) {
         LogStep "Phase 2: create test users on PRIMARY and deploy private keys to DEPENDENCY servers"
@@ -469,22 +637,32 @@ try {
     }
 
     # ============================= PHASE 3: onboard in CyberArk =============================
+    # Seed from the resume checkpoint so a re-run does not duplicate accounts.
     $onboarded = @{}   # name -> CyberArk account id
+    $stateOnboarded = Import-State
+    foreach ($k in $stateOnboarded.Keys) { $onboarded[$k] = $stateOnboarded[$k] }
+
     if ($DoOnboard) {
         LogStep "Phase 3: onboard the test accounts in CyberArk (SSH-key, safe=$Safe)"
+        $newCount = 0
         foreach ($a in $accounts) {
             $name = if ($a -is [hashtable]) { $a.Name } else { $a }
             $priv = if ($a -is [hashtable]) { $a.Priv } else { $null }
-            if ($DryRun) { LogWhatIf "onboard $name@$($primary.Address) as SSH-key account in safe $Safe (platform $PlatformId)"; continue }
+            if ($DryRun) { LogWhatIf "onboard $name@$($primary.Address) as SSH-key account in safe $Safe (platform $PlatformId), unless it already exists"; continue }
+            # idempotent: skip if already known (state) or already present in the vault
+            if ($onboarded.ContainsKey($name)) { LogDebug "skip $name (already onboarded, from state)"; continue }
+            $existing = Find-CaAccount -UserName $name -Address $primary.Address
+            if ($existing) { $onboarded[$name] = $existing.id; LogDebug "reuse existing $name -> id=$($existing.id)"; continue }
             if (-not $priv) { Log "  [!] no private key for $name (run phase 2 first)" Red; continue }
             try {
                 $acct = Add-CaSshKeyAccount -Name "$name-$($primary.Address)" -Address $primary.Address -UserName $name -PrivateKey $priv
-                $onboarded[$name] = $acct.id
+                $onboarded[$name] = $acct.id; $newCount++
                 LogDebug "onboarded $name -> id=$($acct.id)"
             }
             catch { Log "  [!] onboarding failed for $name : $($_.Exception.Message)" Red }
         }
-        Log "Phase 3 done ($($onboarded.Count) onboarded)." Green
+        if (-not $DryRun) { Save-State -Onboarded $onboarded }
+        Log "Phase 3 done ($newCount new, $($onboarded.Count) total known)." Green
     }
 
     # ============================= PHASE 3b: list dependencies + WAIT for "OK" =============================
@@ -524,41 +702,47 @@ try {
 
     # ============================= PHASE 4: rotate + measure =============================
     if ($DoRotate) {
-        LogStep "Phase 4: rotate the keys with the CPM and measure propagation (mode=$RotateMode)"
+        LogStep "Phase 4: rotate + measure (mode=$RotateMode, repeat=$RepeatCount, warmup=$WarmupRuns, ops=$($Operations -join ','))"
         if ($DryRun) {
-            LogWhatIf "for each account: POST /Accounts/{id}/Change (ChangeEntireGroup=$ChangeEntireGroup), then poll vault status + the real key files on every server until all reflect the new key, timing each step"
+            LogWhatIf "for each operation [$($Operations -join ', ')], each account, x$RepeatCount: trigger (ChangeEntireGroup=$ChangeEntireGroup), poll vault + the real key files on every server, split queue/change, SSH-login with the new key, and time it. First $WarmupRuns run(s) per account marked as warm-up."
         }
         else {
             $t0all = Get-Date
             $order = @($onboarded.GetEnumerator() | Sort-Object Name)   # stable, by account name
 
             if ($RotateMode -eq 'Sequential') {
-                Log "  Sequential: one account at a time (trigger -> wait full propagation -> next)" DarkCyan
-                foreach ($kv in $order) {
-                    $target = @{ Name = $kv.Key; Id = $kv.Value }
-                    $target.Baseline = Get-RotationBaseline -Name $target.Name   # baseline right before trigger
-                    $target.Start = Get-Date
-                    try { Invoke-CaChange -AccountId $target.Id | Out-Null; LogDebug "change triggered for $($target.Name)" }
-                    catch { Log "  [!] change trigger failed for $($target.Name): $($_.Exception.Message)" Red; continue }
-                    $rec = Wait-RotationComplete -Target $target
-                    $results.Add($rec)
-                    Log ("  {0}: vault={1}s end-to-end={2}s propagated={3}" -f $rec.Account, $rec.VaultSeconds, $rec.EndToEndSeconds, $rec.PropagatedAll) Green
+                Log "  Sequential: one account at a time, $RepeatCount run(s) each (trigger -> wait full propagation -> next)" DarkCyan
+                foreach ($op in $Operations) {
+                    foreach ($kv in $order) {
+                        for ($it = 1; $it -le $RepeatCount; $it++) {
+                            $target = @{ Name = $kv.Key; Id = $kv.Value; Iteration = $it; IsWarmup = ($it -le $WarmupRuns) }
+                            try { Start-OneRotation -Target $target -Operation $op }
+                            catch { Log "  [!] $op trigger failed for $($target.Name): $($_.Exception.Message)" Red; continue }
+                            $rec = Wait-RotationComplete -Target $target -Operation $op
+                            $results.Add($rec)
+                            $wu = if ($rec.IsWarmup) { ' [warmup]' } else { '' }
+                            Log ("  {0} {1} #{2}{3}: vault={4}s end2end={5}s func={6} {7}" -f $rec.Account, $op, $it, $wu, $rec.VaultSeconds, $rec.EndToEndSeconds, $rec.FunctionalOK, $rec.VaultStatus) Green
+                        }
+                    }
                 }
             }
             else {
-                Log "  Burst: trigger all changes, then measure each" DarkCyan
-                $targets = @()
-                foreach ($kv in $order) { $targets += @{ Name = $kv.Key; Id = $kv.Value; Baseline = (Get-RotationBaseline -Name $kv.Key) } }
-                foreach ($target in $targets) {
-                    $target.Start = Get-Date
-                    try { Invoke-CaChange -AccountId $target.Id | Out-Null; LogDebug "change triggered for $($target.Name)" }
-                    catch { Log "  [!] change trigger failed for $($target.Name): $($_.Exception.Message)" Red; $target.Failed = $true }
-                }
-                foreach ($target in $targets) {
-                    if ($target.Failed) { continue }
-                    $rec = Wait-RotationComplete -Target $target
-                    $results.Add($rec)
-                    Log ("  {0}: vault={1}s end-to-end={2}s propagated={3}" -f $rec.Account, $rec.VaultSeconds, $rec.EndToEndSeconds, $rec.PropagatedAll) Green
+                Log "  Burst: per operation/iteration, trigger all accounts then measure each" DarkCyan
+                foreach ($op in $Operations) {
+                    for ($it = 1; $it -le $RepeatCount; $it++) {
+                        $targets = @()
+                        foreach ($kv in $order) {
+                            $target = @{ Name = $kv.Key; Id = $kv.Value; Iteration = $it; IsWarmup = ($it -le $WarmupRuns) }
+                            try { Start-OneRotation -Target $target -Operation $op } catch { Log "  [!] $op trigger failed for $($target.Name): $($_.Exception.Message)" Red; $target.Failed = $true }
+                            $targets += $target
+                        }
+                        foreach ($target in $targets) {
+                            if ($target.Failed) { continue }
+                            $rec = Wait-RotationComplete -Target $target -Operation $op
+                            $results.Add($rec)
+                            Log ("  {0} {1} #{2}: vault={3}s end2end={4}s func={5} {6}" -f $rec.Account, $op, $it, $rec.VaultSeconds, $rec.EndToEndSeconds, $rec.FunctionalOK, $rec.VaultStatus) Green
+                        }
+                    }
                 }
             }
             Log ("Phase 4 done in {0}s total." -f [math]::Round(((Get-Date) - $t0all).TotalSeconds, 1)) Green
@@ -567,15 +751,42 @@ try {
 
     # ============================= PHASE 6: cleanup =============================
     if ($DoCleanup) {
-        LogStep "Phase 6: cleanup (delete CyberArk accounts + remove users/keys)"
-        foreach ($name in $accounts | ForEach-Object { if ($_ -is [hashtable]) { $_.Name } else { $_ } }) {
-            if ($DryRun) { LogWhatIf "delete CyberArk account $name, userdel on $($primary.Address), remove $DepPrivKeyDir/$name on dependency servers"; continue }
-            if ($onboarded.ContainsKey($name)) { try { Remove-CaAccount -AccountId $onboarded[$name] } catch {} }
-            if ($sshReady) {
-                try { [void](Invoke-Ssh $sshSessions[$primary.Address] "userdel -r $name 2>/dev/null") } catch {}
-                foreach ($d in $deps) { try { [void](Invoke-Ssh $sshSessions[$d.Address] "rm -f '$DepPrivKeyDir/$name'") } catch {} }
+        LogStep "Phase 6: cleanup (mode=$CleanupMode)"
+        # Build the set of accounts to delete from the vault
+        $toDelete = @{}   # name -> id
+        if ($CleanupMode -eq 'ByPrefix') {
+            try {
+                foreach ($f in (Find-CaAccountsByPrefix -SafeName $Safe -Prefix $AccountPrefix)) { $toDelete[$f.userName] = $f.id }
+                Log "  found $($toDelete.Count) account(s) in '$Safe' matching '$AccountPrefix*'" DarkCyan
+            }
+            catch { Log "  [!] could not search by prefix: $($_.Exception.Message)" Red }
+        }
+        else {
+            foreach ($k in $onboarded.Keys) { $toDelete[$k] = $onboarded[$k] }
+        }
+
+        foreach ($kv in $toDelete.GetEnumerator()) {
+            if ($DryRun) { LogWhatIf "delete CyberArk account $($kv.Key) (id=$($kv.Value))"; continue }
+            try { Remove-CaAccount -AccountId $kv.Value } catch { Log "  [!] delete failed for $($kv.Key): $($_.Exception.Message)" Red }
+        }
+
+        # Servers: remove users (PRIMARY) + private key copies (DEPENDENCY)
+        if ($DryRun) {
+            LogWhatIf "on $($primary.Address): userdel -r for '$AccountPrefix-*'  |  on dependency servers: rm $DepPrivKeyDir/$AccountPrefix-*"
+        }
+        elseif ($sshReady) {
+            if ($CleanupMode -eq 'ByPrefix') {
+                [void](Invoke-Ssh $sshSessions[$primary.Address] "for u in `$(getent passwd | awk -F: '{print `$1}' | grep -E '^$AccountPrefix-'); do userdel -r `$u 2>/dev/null; done")
+                foreach ($d in $deps) { [void](Invoke-Ssh $sshSessions[$d.Address] "rm -f $DepPrivKeyDir/$AccountPrefix-*") }
+            }
+            else {
+                foreach ($name in $toDelete.Keys) {
+                    [void](Invoke-Ssh $sshSessions[$primary.Address] "userdel -r $name 2>/dev/null")
+                    foreach ($d in $deps) { [void](Invoke-Ssh $sshSessions[$d.Address] "rm -f '$DepPrivKeyDir/$name'") }
+                }
             }
         }
+        if (-not $DryRun -and (Test-Path -LiteralPath $StateFile)) { Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue }
         Log "Phase 6 done." Green
     }
 }
@@ -587,18 +798,39 @@ finally {
 }
 
 # ============================= REPORT =============================
+function Measure-Stats {
+    param([double[]]$Values)
+    if (-not $Values -or $Values.Count -eq 0) { return $null }
+    $sorted = @($Values | Sort-Object)
+    $avg = ($Values | Measure-Object -Average).Average
+    $sd = if ($Values.Count -gt 1) { [math]::Sqrt((($Values | ForEach-Object { [math]::Pow($_ - $avg, 2) } | Measure-Object -Sum).Sum) / ($Values.Count - 1)) } else { 0 }
+    $p95 = $sorted[[math]::Min($sorted.Count - 1, [int][math]::Ceiling(0.95 * $sorted.Count) - 1)]
+    return [pscustomobject]@{ N = $Values.Count; Min = [math]::Round($sorted[0], 1); Avg = [math]::Round($avg, 1); P95 = [math]::Round($p95, 1); Max = [math]::Round($sorted[-1], 1); StdDev = [math]::Round($sd, 1) }
+}
+
 if ($results.Count -gt 0) {
     $results | Export-Csv -LiteralPath $ResultsCsv -NoTypeInformation -Encoding UTF8
-    $vals = @($results | Where-Object { $_.EndToEndSeconds } | Select-Object -ExpandProperty EndToEndSeconds)
     Log ""
-    LogStep "Results"
-    Log  "Accounts rotated  : $($results.Count)"
-    if ($vals.Count -gt 0) {
-        $sorted = $vals | Sort-Object
-        $p95 = $sorted[[math]::Min($sorted.Count - 1, [int][math]::Ceiling(0.95 * $sorted.Count) - 1)]
-        Log ("End-to-end (s)    : min={0}  avg={1}  p95={2}  max={3}" -f $sorted[0], [math]::Round(($vals | Measure-Object -Average).Average, 1), $p95, $sorted[-1])
+    LogStep "Results (warm-up runs excluded from the stats)"
+    $measured = @($results | Where-Object { -not $_.IsWarmup })
+    Log  "Measured runs     : $($measured.Count) / $($results.Count) total (warm-up: $(@($results | Where-Object { $_.IsWarmup }).Count))"
+    $failed = @($measured | Where-Object { $_.VaultStatus -ne 'success' })
+    if ($failed.Count) { Log "  failures/timeouts : $($failed.Count)" Red }
+    $funcKo = @($measured | Where-Object { $_.FunctionalOK -eq $false })
+    if ($funcKo.Count) { Log "  functional KO     : $($funcKo.Count) (new key did not log in)" Red }
+
+    foreach ($op in ($measured | Select-Object -ExpandProperty Operation -Unique)) {
+        $opRows = @($measured | Where-Object { $_.Operation -eq $op })
+        $e2e = @($opRows | Where-Object { $_.EndToEndSeconds } | ForEach-Object { [double]$_.EndToEndSeconds })
+        $vlt = @($opRows | Where-Object { $_.VaultSeconds }   | ForEach-Object { [double]$_.VaultSeconds })
+        $s1 = Measure-Stats $e2e; $s2 = Measure-Stats $vlt
+        Log ""
+        Log "  [$op] ($($opRows.Count) runs)" Cyan
+        if ($s2) { Log ("    vault (s)       : min={0} avg={1} p95={2} max={3} sd={4}" -f $s2.Min, $s2.Avg, $s2.P95, $s2.Max, $s2.StdDev) }
+        if ($s1) { Log ("    end-to-end (s)  : min={0} avg={1} p95={2} max={3} sd={4}" -f $s1.Min, $s1.Avg, $s1.P95, $s1.Max, $s1.StdDev) }
     }
-    Log  "CSV               : $ResultsCsv" Green
+    Log ""
+    Log  "Per-run CSV       : $ResultsCsv" Green
 }
 elseif ($DryRun) {
     Log ""
