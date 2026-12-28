@@ -90,6 +90,12 @@ $Safe        = 'STRESS-TEST-SSH'       # safe that will hold the test accounts
 $PlatformId  = 'UnixSSHKeys'           # SSH-key platform id (adjust to your platform)
 $AutomaticManagement = $true           # let the CPM manage (required to rotate)
 
+# --- Dependencies (created manually in CyberArk, no Discovery) ---
+# After onboarding, the script lists every private-key dependency it placed on the
+# servers (what you must register in CyberArk by hand), exports it to a CSV, then
+# PAUSES until you type OK — so you can create the dependencies, then let it rotate.
+$PauseForDependencies = $true
+
 # --- Rotation / measurement ---
 $RotateMode      = 'Sequential'        # 'Sequential' (one by one) | 'Burst' (all then wait)
 $ChangeEntireGroup = $true             # ask CPM to change the account AND its dependencies
@@ -134,6 +140,17 @@ function Log      { param($m, $c = 'Gray')    Write-Host $m -ForegroundColor $c 
 function LogStep  { param($m) Write-Host "==> $m" -ForegroundColor Cyan }
 function LogDebug { param($m) if ($DebugMode) { Write-Host "[DEBUG] $m" -ForegroundColor DarkGray } }
 function LogWhatIf{ param($m) Write-Host "[DRY-RUN] would: $m" -ForegroundColor Yellow }
+
+function Wait-ForOk {
+    <#  Block until the user types OK (case-insensitive). ABORT raises to stop.  #>
+    param([string]$Prompt = "Type OK to continue, or ABORT to stop")
+    while ($true) {
+        $ans = Read-Host $Prompt
+        if ("$ans" -match '^(?i)\s*ok\s*$')    { return }
+        if ("$ans" -match '^(?i)\s*abort\s*$') { throw "Aborted by user at the dependency gate." }
+        Write-Host "  (type OK to continue, or ABORT to stop)" -ForegroundColor DarkGray
+    }
+}
 #endregion
 
 #region ----------------------------------------------------------- PVWA REST (reused helpers)
@@ -410,6 +427,41 @@ try {
             catch { Log "  [!] onboarding failed for $name : $($_.Exception.Message)" Red }
         }
         Log "Phase 3 done ($($onboarded.Count) onboarded)." Green
+    }
+
+    # ============================= PHASE 3b: list dependencies + WAIT for "OK" =============================
+    if ($DoRotate -and $PauseForDependencies) {
+        LogStep "Phase 3b: dependencies to create MANUALLY in CyberArk (no Discovery)"
+        $names = @($accounts | ForEach-Object { if ($_ -is [hashtable]) { $_.Name } else { $_ } })
+        $depRows = New-Object System.Collections.Generic.List[object]
+        foreach ($nm in $names) {
+            foreach ($d in $deps) {
+                $depRows.Add([pscustomobject]@{
+                    MasterAccount  = "$nm-$($primary.Address)"
+                    MasterUser     = $nm
+                    MasterAddress  = $primary.Address
+                    MasterId       = if ($onboarded.ContainsKey($nm)) { $onboarded[$nm] } else { '(not onboarded)' }
+                    DependencyType = 'SSH private key file'
+                    OnServer       = $d.Address
+                    KeyFilePath    = "$DepPrivKeyDir/$nm"
+                    LogonAccount   = "$($d.RootUser)@$($d.RootAddressInVault)"
+                })
+            }
+        }
+        $depCsv = "$OutputDir\Dependencies_to_create_$(Get-Date -Format 'yyyy-MM-dd_HHmmss').csv"
+        $depRows | Export-Csv -LiteralPath $depCsv -NoTypeInformation -Encoding UTF8
+        Log ""
+        Log "Create these $($depRows.Count) private-key-file dependencies in CyberArk (master account -> key file on server):" Yellow
+        $depRows | Select-Object MasterAccount, OnServer, KeyFilePath, LogonAccount | Format-Table -AutoSize | Out-Host
+        Log "Full list exported to: $depCsv" Green
+        Log ""
+        if ($DryRun) {
+            LogWhatIf "PAUSE here and wait for you to type OK once the dependencies are created"
+        }
+        else {
+            Log "Create the dependencies above in CyberArk, then type OK to run the rotation test." Cyan
+            Wait-ForOk -Prompt "Dependencies created? Type OK to continue (ABORT to stop)"
+        }
     }
 
     # ============================= PHASE 4: rotate + measure =============================
