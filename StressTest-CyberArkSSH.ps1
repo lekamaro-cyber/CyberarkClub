@@ -367,8 +367,8 @@ function Get-RotationBaseline {
     param([string]$Name)
     $bl = @{}
     if ($VerifyOnServers -and $sshReady) {
-        $bl[$primary.Address] = Get-RemoteKeyFingerprint -Session $sshSessions[$primary.Address] -Path "/home/$Name/.ssh/authorized_keys"
-        foreach ($d in $deps) { $bl[$d.Address] = Get-RemoteKeyFingerprint -Session $sshSessions[$d.Address] -Path "$DepPrivKeyDir/$Name" -Private }
+        $bl[$primary.Address] = Get-RemoteKeyFingerprint -Session $SessionMap[$primary.Address] -Path "/home/$Name/.ssh/authorized_keys"
+        foreach ($d in $deps) { $bl[$d.Address] = Get-RemoteKeyFingerprint -Session $SessionMap[$d.Address] -Path "$DepPrivKeyDir/$Name" -Private }
     }
     return $bl
 }
@@ -385,8 +385,8 @@ function Invoke-FailureDiagnostics {
     param([hashtable]$Target, $Acct)
     $parts = @()
     if ($Acct) { $parts += "vault.status=$($Acct.secretManagement.status)"; if ($Acct.secretManagement.lastModifiedTime) { $parts += "lastModified=$($Acct.secretManagement.lastModifiedTime)" } }
-    if ($sshReady -and $sshSessions[$primary.Address]) {
-        $log = Invoke-Ssh $sshSessions[$primary.Address] "grep -h '$($Target.Name)' /var/log/secure /var/log/auth.log 2>/dev/null | tail -n 3"
+    if ($sshReady -and $SessionMap[$primary.Address]) {
+        $log = Invoke-Ssh $SessionMap[$primary.Address] "grep -h '$($Target.Name)' /var/log/secure /var/log/auth.log 2>/dev/null | tail -n 3"
         if ($log) { $parts += "log: $($log -replace '\s+', ' ')" }
     }
     return ($parts -join ' | ')
@@ -424,7 +424,7 @@ function Wait-RotationComplete {
                 if ($serverDone[$srvAddr]) { continue }
                 $isPriv = ($srvAddr -ne $primary.Address)
                 $path = if ($isPriv) { "$DepPrivKeyDir/$($Target.Name)" } else { "/home/$($Target.Name)/.ssh/authorized_keys" }
-                $fp = if ($isPriv) { Get-RemoteKeyFingerprint -Session $sshSessions[$srvAddr] -Path $path -Private } else { Get-RemoteKeyFingerprint -Session $sshSessions[$srvAddr] -Path $path }
+                $fp = if ($isPriv) { Get-RemoteKeyFingerprint -Session $SessionMap[$srvAddr] -Path $path -Private } else { Get-RemoteKeyFingerprint -Session $SessionMap[$srvAddr] -Path $path }
                 if ($fp -and $fp -ne $Target.Baseline[$srvAddr]) { $serverDone[$srvAddr] = Get-Date }
             }
         }
@@ -438,7 +438,7 @@ function Wait-RotationComplete {
     if ($expectKeyChange -and $FunctionalTest -and $sshReady -and $vaultDone -and -not $vaultFailed) {
         $allOk = $true
         foreach ($d in $deps) {
-            $ok = Test-SshLoginFromDep -DepSession $sshSessions[$d.Address] -KeyPath "$DepPrivKeyDir/$($Target.Name)" -User $Target.Name -PrimaryAddr $primary.Address -Port $primary.SshPort
+            $ok = Test-SshLoginFromDep -DepSession $SessionMap[$d.Address] -KeyPath "$DepPrivKeyDir/$($Target.Name)" -User $Target.Name -PrimaryAddr $primary.Address -Port $primary.SshPort
             if (-not $ok) { $allOk = $false }
         }
         $functional = $allOk
@@ -504,8 +504,8 @@ function Invoke-PreFlight {
     foreach ($srv in $Servers) {
         try { [void][System.Net.Dns]::GetHostAddresses($srv.Address); Log "  [OK]   DNS resolves $($srv.Address)" Green }
         catch { Log "  [WARN] DNS cannot resolve $($srv.Address)" Yellow }
-        if ($sshReady -and $sshSessions[$srv.Address]) {
-            if ((Invoke-Ssh $sshSessions[$srv.Address] "echo PING") -match 'PING') { Log "  [OK]   SSH works on $($srv.Address)" Green }
+        if ($sshReady -and $SessionMap[$srv.Address]) {
+            if ((Invoke-Ssh $SessionMap[$srv.Address] "echo PING") -match 'PING') { Log "  [OK]   SSH works on $($srv.Address)" Green }
             else { Log "  [FAIL] SSH not responding on $($srv.Address)" Red; $ok = $false }
         }
     }
@@ -571,7 +571,7 @@ $script:AuthType = $AuthType
 $script:Token = $null
 
 $sshReady = $false
-$sshSessions = @{}   # server address -> SSH session
+$SessionMap = @{}   # server address -> SSH session
 $results = New-Object System.Collections.Generic.List[object]
 
 try {
@@ -595,7 +595,7 @@ try {
             $pw = Get-CaSecret -AccountId $acct.id -Reason 'SSH stress test'
             $srv._RootSecure = (ConvertTo-SecureString "$pw" -AsPlainText -Force)
             $sess = New-SshToServer -Address $srv.Address -Port $srv.SshPort -RootUser $srv.RootUser -RootPassword $srv._RootSecure
-            $sshSessions[$srv.Address] = $sess
+            $SessionMap[$srv.Address] = $sess
             Log "  SSH session open to $($srv.Address) (session $($sess.SessionId))." Green
         }
     }
@@ -605,7 +605,7 @@ try {
     # ============================= PHASE 2: OS setup (users + keys over SSH) =============================
     if ($DoOsSetup) {
         LogStep "Phase 2: create test users on PRIMARY and deploy private keys to DEPENDENCY servers"
-        $primSess = $sshSessions[$primary.Address]
+        $primSess = $SessionMap[$primary.Address]
         for ($idx = 0; $idx -lt $accounts.Count; $idx++) {
             $name = $accounts[$idx]
             $kp = $null
@@ -625,7 +625,7 @@ try {
             # 2b) DEPENDENCY servers: drop the PRIVATE key under root's ~/.ssh
             foreach ($d in $deps) {
                 if ($DryRun) { LogWhatIf "on $($d.Address): write $DepPrivKeyDir/$name (private key, 600, root)"; continue }
-                $ds = $sshSessions[$d.Address]
+                $ds = $SessionMap[$d.Address]
                 Write-RemoteFile -Session $ds -Path "$DepPrivKeyDir/$name" -Content $kp.Priv -Perms '600' -Owner 'root:root'
             }
 
@@ -776,13 +776,13 @@ try {
         }
         elseif ($sshReady) {
             if ($CleanupMode -eq 'ByPrefix') {
-                [void](Invoke-Ssh $sshSessions[$primary.Address] "for u in `$(getent passwd | awk -F: '{print `$1}' | grep -E '^$AccountPrefix-'); do userdel -r `$u 2>/dev/null; done")
-                foreach ($d in $deps) { [void](Invoke-Ssh $sshSessions[$d.Address] "rm -f $DepPrivKeyDir/$AccountPrefix-*") }
+                [void](Invoke-Ssh $SessionMap[$primary.Address] "for u in `$(getent passwd | awk -F: '{print `$1}' | grep -E '^$AccountPrefix-'); do userdel -r `$u 2>/dev/null; done")
+                foreach ($d in $deps) { [void](Invoke-Ssh $SessionMap[$d.Address] "rm -f $DepPrivKeyDir/$AccountPrefix-*") }
             }
             else {
                 foreach ($name in $toDelete.Keys) {
-                    [void](Invoke-Ssh $sshSessions[$primary.Address] "userdel -r $name 2>/dev/null")
-                    foreach ($d in $deps) { [void](Invoke-Ssh $sshSessions[$d.Address] "rm -f '$DepPrivKeyDir/$name'") }
+                    [void](Invoke-Ssh $SessionMap[$primary.Address] "userdel -r $name 2>/dev/null")
+                    foreach ($d in $deps) { [void](Invoke-Ssh $SessionMap[$d.Address] "rm -f '$DepPrivKeyDir/$name'") }
                 }
             }
         }
@@ -791,7 +791,7 @@ try {
     }
 }
 finally {
-    foreach ($s in $sshSessions.Values) { try { Remove-SSHSession -SessionId $s.SessionId | Out-Null } catch {} }
+    foreach ($s in $SessionMap.Values) { try { Remove-SSHSession -SessionId $s.SessionId | Out-Null } catch {} }
     if ($script:Token) { Invoke-PvwaLogoff }
     if (-not $DryRun -and (Test-Path -LiteralPath $LocalKeyDir)) { Remove-Item -LiteralPath $LocalKeyDir -Recurse -Force -ErrorAction SilentlyContinue }
     Log "Disconnected." Cyan
