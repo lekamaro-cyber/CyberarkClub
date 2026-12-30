@@ -349,11 +349,14 @@ function New-LocalKeyPair {
     if (-not (Test-Path -LiteralPath $LocalKeyDir)) { New-Item -ItemType Directory -Force -Path $LocalKeyDir | Out-Null }
     $priv = Join-Path $LocalKeyDir $Name
     if (Test-Path -LiteralPath $priv) { Remove-Item -LiteralPath $priv, "$priv.pub" -Force -ErrorAction SilentlyContinue }
-    $kargs = @('-t', $KeyType, '-N', '', '-f', $priv, '-C', "$Name-stress")
+    # Empty passphrase: pass '""' (literal two double-quotes), NOT '' — Windows PowerShell
+    # drops an empty native argument, which makes ssh-keygen misparse ("Too many arguments").
+    $kargs = @('-t', $KeyType, '-N', '""', '-f', $priv, '-C', "$Name-stress", '-q')
     if ($KeyType -eq 'rsa') { $kargs += @('-b', "$KeyBits") }
-    & ssh-keygen @kargs | Out-Null
+    & ssh-keygen @kargs 2>&1 | Out-Null
+    if (-not (Test-Path -LiteralPath "$priv.pub")) { throw "ssh-keygen did not produce a key for $Name (check `$KeyType='$KeyType')." }
     return @{
-        Priv = (Get-Content -LiteralPath $priv -Raw)
+        Priv = ((Get-Content -LiteralPath $priv -Raw) -replace "`r`n", "`n")   # LF-only for Linux
         Pub  = (Get-Content -LiteralPath "$priv.pub" -Raw).Trim()
         PrivPath = $priv
         PubPath  = "$priv.pub"
