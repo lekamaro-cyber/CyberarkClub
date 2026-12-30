@@ -620,9 +620,9 @@ try {
             }
             else {
                 [void](Invoke-Ssh $primSess "id -u $name >/dev/null 2>&1 || useradd -m -s $TestUserShell $name")
-                $home = "/home/$name"
-                Write-RemoteFile -Session $primSess -Path "$home/.ssh/authorized_keys" -Content ($kp.Pub + "`n") -Perms '600' -Owner "${name}:${name}"
-                [void](Invoke-Ssh $primSess "chmod 700 '$home/.ssh' && chown -R ${name}:${name} '$home/.ssh'")
+                $userHome = "/home/$name"
+                Write-RemoteFile -Session $primSess -Path "$userHome/.ssh/authorized_keys" -Content ($kp.Pub + "`n") -Perms '600' -Owner "${name}:${name}"
+                [void](Invoke-Ssh $primSess "chmod 700 '$userHome/.ssh' && chown -R ${name}:${name} '$userHome/.ssh'")
             }
 
             # 2b) DEPENDENCY servers: drop the PRIVATE key under root's ~/.ssh
