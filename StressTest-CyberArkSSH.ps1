@@ -704,7 +704,7 @@ try {
     if ($DoRotate) {
         LogStep "Phase 4: rotate + measure (mode=$RotateMode, repeat=$RepeatCount, warmup=$WarmupRuns, ops=$($Operations -join ','))"
         if ($DryRun) {
-            LogWhatIf "for each operation [$($Operations -join ', ')], each account, x$RepeatCount: trigger (ChangeEntireGroup=$ChangeEntireGroup), poll vault + the real key files on every server, split queue/change, SSH-login with the new key, and time it. First $WarmupRuns run(s) per account marked as warm-up."
+            LogWhatIf "for each operation [$($Operations -join ', ')], each account, x$($RepeatCount): trigger (ChangeEntireGroup=$ChangeEntireGroup), poll vault + the real key files on every server, split queue/change, SSH-login with the new key, and time it. First $WarmupRuns run(s) per account marked as warm-up."
         }
         else {
             $t0all = Get-Date
