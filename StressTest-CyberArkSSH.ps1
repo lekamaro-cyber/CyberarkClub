@@ -90,6 +90,14 @@ $Safe        = 'STRESS-TEST-SSH'       # safe that will hold the test accounts
 $PlatformId  = 'UnixSSHKeys'           # SSH-key platform id (adjust to your platform)
 $AutomaticManagement = $true           # let the CPM manage (required to rotate)
 
+# --- Bulk-upload CSV for the DEPENDENT accounts (PVWA 'Bulk upload of accounts' format) ---
+# The script generates a ready-to-import CSV: one row per (account x dependency server),
+# each dependent linked to its master via linkedAccountNameIndex1. Import it in PVWA
+# instead of creating the dependencies by hand.
+$DependentPlatformId = $PlatformId     # platform for the dependent accounts (often same as master)
+$BulkSecretMode      = 'Empty'         # 'Empty' (dependent syncs from master via the link) | 'PrivateKey' (embed the key)
+$MasterFolder        = 'Root'          # vault folder of the master accounts (usually 'Root')
+
 # --- Dependencies (created manually in CyberArk, no Discovery) ---
 # After onboarding, the script lists every private-key dependency it placed on the
 # servers (what you must register in CyberArk by hand), exports it to a CSV, then
@@ -558,6 +566,32 @@ function Save-State {
 }
 #endregion
 
+#region ----------------------------------------------------------- Bulk-upload CSV
+function Export-BulkUploadCsv {
+    <#  Generate a PVWA 'Bulk upload of accounts' CSV for the DEPENDENT accounts:
+        one row per (account x dependency server), each linked to its master.  #>
+    param($Accounts)   # array of names (string) or records (@{ Name; Priv })
+    $header = 'userName,address,safeName,platformID,secret,automaticManagementEnabled,manualManagementReason,groupName,logonDomain,linkedAccountNameIndex1,linkedAccountSafeIndex1,linkedAccountFolderIndex1,linkedAccountNameIndex2,linkedAccountSafeIndex2,linkedAccountFolderIndex2,linkedAccountNameIndex3,linkedAccountSafeIndex3,linkedAccountFolderIndex3'
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine($header)
+    foreach ($a in $Accounts) {
+        $nm   = if ($a -is [hashtable]) { $a.Name } else { $a }
+        $priv = if ($a -is [hashtable]) { $a.Priv } else { $null }
+        $master = "$nm-$($primary.Address)"
+        $secret = ''
+        if ($BulkSecretMode -eq 'PrivateKey' -and $priv) { $secret = '"' + ($priv -replace '"', '""') + '"' }  # quoted, multi-line
+        foreach ($d in $deps) {
+            $row = @($nm, $d.Address, $Safe, $DependentPlatformId, $secret, 'TRUE', '', '', '',
+                     $master, $Safe, $MasterFolder, '', '', '', '', '', '')
+            [void]$sb.AppendLine(($row -join ','))
+        }
+    }
+    $path = "$OutputDir\BulkUpload_dependents_$(Get-Date -Format 'yyyy-MM-dd_HHmmss').csv"
+    Set-Content -LiteralPath $path -Value $sb.ToString() -Encoding UTF8 -NoNewline
+    return $path
+}
+#endregion
+
 # =====================================================================================
 # ===============================  MAIN  ==============================================
 # =====================================================================================
@@ -683,6 +717,14 @@ try {
         }
         if (-not $DryRun) { Save-State -Onboarded $onboarded }
         Log "Phase 3 done ($newCount new, $($onboarded.Count) total known)." Green
+    }
+
+    # ============================= PHASE 3a: bulk-upload CSV for the dependent accounts =============================
+    if ($deps.Count -gt 0) {
+        $bulkPath = Export-BulkUploadCsv -Accounts $accounts
+        $bulkRows = $accounts.Count * $deps.Count
+        LogStep "Bulk-upload CSV generated ($bulkRows dependent-account rows, secret=$BulkSecretMode)"
+        Log "  Import it in PVWA (Accounts -> Bulk upload) to create the dependents: $bulkPath" Green
     }
 
     # ============================= PHASE 3b: list dependencies + WAIT for "OK" =============================
