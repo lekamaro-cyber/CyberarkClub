@@ -207,6 +207,23 @@ function Invoke-PvwaRequest {
         }
     }
 }
+
+function Get-RestErrorBody {
+    <#  Extract the server's response body (the real CyberArk error) from an error.  #>
+    param($ErrorRecord)
+    if ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) { return "$($ErrorRecord.ErrorDetails.Message)" }
+    try {
+        $resp = $ErrorRecord.Exception.Response
+        if ($resp) {
+            $s = $resp.GetResponseStream(); $s.Position = 0
+            $r = New-Object System.IO.StreamReader($s)
+            $body = $r.ReadToEnd(); $r.Close()
+            if ($body) { return $body }
+        }
+    }
+    catch {}
+    return "$($ErrorRecord.Exception.Message)"
+}
 #endregion
 
 #region ----------------------------------------------------------- CyberArk account helpers
@@ -768,10 +785,13 @@ try {
             foreach ($k in $onboarded.Keys) { $toDelete[$k] = $onboarded[$k] }
         }
 
+        $delOk = 0; $delKo = 0
         foreach ($kv in $toDelete.GetEnumerator()) {
             if ($DryRun) { LogWhatIf "delete CyberArk account $($kv.Key) (id=$($kv.Value))"; continue }
-            try { Remove-CaAccount -AccountId $kv.Value } catch { Log "  [!] delete failed for $($kv.Key): $($_.Exception.Message)" Red }
+            try { Remove-CaAccount -AccountId $kv.Value; $delOk++ }
+            catch { $delKo++; Log "  [!] delete failed for $($kv.Key) (id=$($kv.Value)): $(Get-RestErrorBody $_)" Red }
         }
+        if (-not $DryRun) { Log "  deleted $delOk, failed $delKo" DarkCyan }
 
         # Servers: remove users (PRIMARY) + private key copies (DEPENDENCY)
         if ($DryRun) {
