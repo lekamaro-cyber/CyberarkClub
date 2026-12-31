@@ -1,0 +1,5 @@
+userName,address,safeName,platformID,secret,automaticManagementEnabled,manualManagementReason,groupName,logonDomain,linkedAccountNameIndex1,linkedAccountSafeIndex1,linkedAccountFolderIndex1,linkedAccountNameIndex2,linkedAccountSafeIndex2,linkedAccountFolderIndex2,linkedAccountNameIndex3,linkedAccountSafeIndex3,linkedAccountFolderIndex3
+svc-stress-01,FRPRDSRV10028,CYK-G-FR-UNX-S-PRE,PAM_UNX_SSH_KEYS_2222,,TRUE,,,,svc-stress-01-FRPRDSRV10027,CYK-G-FR-UNX-S-PRE,Root,,,,,,
+svc-stress-01,FRDRPSRV10024,CYK-G-FR-UNX-S-PRE,PAM_UNX_SSH_KEYS_2222,,TRUE,,,,svc-stress-01-FRPRDSRV10027,CYK-G-FR-UNX-S-PRE,Root,,,,,,
+svc-stress-02,FRPRDSRV10028,CYK-G-FR-UNX-S-PRE,PAM_UNX_SSH_KEYS_2222,,TRUE,,,,svc-stress-02-FRPRDSRV10027,CYK-G-FR-UNX-S-PRE,Root,,,,,,
+svc-stress-02,FRDRPSRV10024,CYK-G-FR-UNX-S-PRE,PAM_UNX_SSH_KEYS_2222,,TRUE,,,,svc-stress-02-FRPRDSRV10027,CYK-G-FR-UNX-S-PRE,Root,,,,,,
