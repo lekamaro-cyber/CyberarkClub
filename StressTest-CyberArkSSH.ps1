@@ -60,15 +60,18 @@ $PvwaPassword = ''                               # empty = secure prompt (recomm
 $SkipCertificateCheck = $false
 $MaxRelogon  = 3
 
-# --- The 3 (or 2) servers. Root passwords are retrieved from CyberArk. ---
-# For each server give: its network Address (what you SSH to), the CyberArk root
-# account identity (userName + address used to find it in the vault), and SSH port.
-# Set IsPrimary on exactly ONE server (where the test OS accounts are created).
+# --- The 3 (or 2) servers. The PRIVILEGED account's password is retrieved from CyberArk. ---
+# On hardened hosts root SSH login is disabled (PermitRootLogin no), so use a NON-ROOT
+# privileged account that can log in AND has sudo (e.g. 'adminunx'). The script connects
+# as it and runs privileged commands via sudo (set $UseSudo below).
+# For each server give: Address (what you SSH to), the privileged account identity in the
+# vault (PrivUser + PrivAddressInVault), and SSH port. Set IsPrimary on exactly ONE server.
 $Servers = @(
-    @{ Address = 'srv01.intra.corp'; RootUser = 'root'; RootAddressInVault = 'srv01.intra.corp'; SshPort = 22; IsPrimary = $true  },
-    @{ Address = 'srv02.intra.corp'; RootUser = 'root'; RootAddressInVault = 'srv02.intra.corp'; SshPort = 22; IsPrimary = $false },
-    @{ Address = 'srv03.intra.corp'; RootUser = 'root'; RootAddressInVault = 'srv03.intra.corp'; SshPort = 22; IsPrimary = $false }
+    @{ Address = 'FRPRDSRV10027'; PrivUser = 'adminunx'; PrivAddressInVault = 'FRPRDSRV10027'; SshPort = 2222; IsPrimary = $true  },
+    @{ Address = 'FRPRDSRV10028'; PrivUser = 'adminunx'; PrivAddressInVault = 'FRPRDSRV10028'; SshPort = 2222; IsPrimary = $false },
+    @{ Address = 'FRDRPSRV10024'; PrivUser = 'adminunx'; PrivAddressInVault = 'FRDRPSRV10024'; SshPort = 2222; IsPrimary = $false }
 )
+$UseSudo = $true                       # prefix privileged commands with sudo (non-root login)
 
 # --- Test accounts to create ---
 $AccountCount     = 20                 # how many test SSH-key accounts (20-30)
@@ -153,6 +156,7 @@ else { $script:IrmExtra = @{} }
 
 $PvwaUrl = $PvwaUrl.TrimEnd('/')
 $ApiBase = "$PvwaUrl/PasswordVault/api"
+$script:Sudo = if ($UseSudo) { 'sudo ' } else { '' }   # prefix for privileged remote commands
 #endregion
 
 #region ----------------------------------------------------------- Logging
@@ -323,8 +327,8 @@ function Assert-PoshSSH {
 function New-SshToServer {
     <#  Open a Posh-SSH session to a server as root (password from the vault).
         Returns the session object (has .SessionId).  #>
-    param([string]$Address, [int]$Port, [string]$RootUser, [securestring]$RootPassword)
-    $cred = New-Object System.Management.Automation.PSCredential($RootUser, $RootPassword)
+    param([string]$Address, [int]$Port, [string]$PrivUser, [securestring]$PrivPassword)
+    $cred = New-Object System.Management.Automation.PSCredential($PrivUser, $PrivPassword)
     return New-SSHSession -ComputerName $Address -Port $Port -Credential $cred -AcceptKey -ConnectionTimeout 30
 }
 
@@ -342,15 +346,17 @@ function Write-RemoteFile {
     param($Session, [string]$Path, [string]$Content, [string]$Perms = '600', [string]$Owner = $null)
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Content))
     $dir = ($Path -replace '/[^/]+$', '')
-    [void](Invoke-Ssh $Session "mkdir -p '$dir' && printf '%s' '$b64' | base64 -d > '$Path' && chmod $Perms '$Path'")
-    if ($Owner) { [void](Invoke-Ssh $Session "chown $Owner '$Path'") }
+    # sudo tee writes into privileged dirs (/root/.ssh, another user's ~/.ssh) when logged in as a non-root account
+    [void](Invoke-Ssh $Session "$($script:Sudo)mkdir -p '$dir' && printf '%s' '$b64' | base64 -d | $($script:Sudo)tee '$Path' >/dev/null && $($script:Sudo)chmod $Perms '$Path'")
+    if ($Owner) { [void](Invoke-Ssh $Session "$($script:Sudo)chown $Owner '$Path'") }
 }
 
 function Test-SshLoginFromDep {
     <#  From a dependency server (root, which holds the account's private key copy),
         try to SSH into the account on the primary with that key. True = key works.  #>
     param($DepSession, [string]$KeyPath, [string]$User, [string]$PrimaryAddr, [int]$Port = 22)
-    $cmd = "ssh -i '$KeyPath' -p $Port -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null $User@$PrimaryAddr 'echo LOGIN_OK' 2>/dev/null"
+    # sudo: the private key lives under a privileged dir the login account cannot read directly
+    $cmd = "$($script:Sudo)ssh -i '$KeyPath' -p $Port -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null $User@$PrimaryAddr 'echo LOGIN_OK' 2>/dev/null"
     $out = Invoke-Ssh $DepSession $cmd 40
     return ($out -match 'LOGIN_OK')
 }
@@ -360,10 +366,10 @@ function Get-RemoteKeyFingerprint {
         Returns '' if the file is missing/unreadable.  #>
     param($Session, [string]$Path, [switch]$Private)
     if ($Private) {
-        # derive the public key from the private key, then fingerprint it
-        return Invoke-Ssh $Session "ssh-keygen -yf '$Path' 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print `$2}'"
+        # derive the public key from the private key, then fingerprint it (sudo: key under a privileged dir)
+        return Invoke-Ssh $Session "$($script:Sudo)ssh-keygen -yf '$Path' 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print `$2}'"
     }
-    return Invoke-Ssh $Session "ssh-keygen -lf '$Path' 2>/dev/null | awk '{print `$2}'"
+    return Invoke-Ssh $Session "$($script:Sudo)ssh-keygen -lf '$Path' 2>/dev/null | awk '{print `$2}'"
 }
 #endregion
 
@@ -414,7 +420,7 @@ function Invoke-FailureDiagnostics {
     $parts = @()
     if ($Acct) { $parts += "vault.status=$($Acct.secretManagement.status)"; if ($Acct.secretManagement.lastModifiedTime) { $parts += "lastModified=$($Acct.secretManagement.lastModifiedTime)" } }
     if ($sshReady -and $SessionMap[$primary.Address]) {
-        $log = Invoke-Ssh $SessionMap[$primary.Address] "grep -h '$($Target.Name)' /var/log/secure /var/log/auth.log 2>/dev/null | tail -n 3"
+        $log = Invoke-Ssh $SessionMap[$primary.Address] "$($script:Sudo)grep -h '$($Target.Name)' /var/log/secure /var/log/auth.log 2>/dev/null | tail -n 3"
         if ($log) { $parts += "log: $($log -replace '\s+', ' ')" }
     }
     return ($parts -join ' | ')
@@ -533,8 +539,12 @@ function Invoke-PreFlight {
         try { [void][System.Net.Dns]::GetHostAddresses($srv.Address); Log "  [OK]   DNS resolves $($srv.Address)" Green }
         catch { Log "  [WARN] DNS cannot resolve $($srv.Address)" Yellow }
         if ($sshReady -and $SessionMap[$srv.Address]) {
-            if ((Invoke-Ssh $SessionMap[$srv.Address] "echo PING") -match 'PING') { Log "  [OK]   SSH works on $($srv.Address)" Green }
+            if ((Invoke-Ssh $SessionMap[$srv.Address] "echo PING") -match 'PING') { Log "  [OK]   SSH works on $($srv.Address) (as $($srv.PrivUser))" Green }
             else { Log "  [FAIL] SSH not responding on $($srv.Address)" Red; $ok = $false }
+            if ($UseSudo -and $DoOsSetup) {
+                if ((Invoke-Ssh $SessionMap[$srv.Address] "sudo -n true 2>&1 && echo SUDO_OK") -match 'SUDO_OK') { Log "  [OK]   passwordless sudo works on $($srv.Address)" Green }
+                else { Log "  [FAIL] 'sudo -n' failed on $($srv.Address) for $($srv.PrivUser) (need NOPASSWD sudo)" Red; $ok = $false }
+            }
         }
     }
     if (-not $ok -and -not $DryRun) { throw "Pre-flight failed. Fix the [FAIL] items (or set `$PreFlight = `$false)." }
@@ -638,17 +648,17 @@ try {
     if ($needSsh) { $sshReady = Assert-PoshSSH }
 
     foreach ($srv in $Servers) {
-        $acct = Find-CaAccount -UserName $srv.RootUser -Address $srv.RootAddressInVault
-        if (-not $acct) { Log "  [!] root account not found in CyberArk for $($srv.Address) ($($srv.RootUser)@$($srv.RootAddressInVault))" Red; continue }
-        $srv._RootAccountId = $acct.id
-        $srv._RootSafe = $acct.safeName
+        $acct = Find-CaAccount -UserName $srv.PrivUser -Address $srv.PrivAddressInVault
+        if (-not $acct) { Log "  [!] root account not found in CyberArk for $($srv.Address) ($($srv.PrivUser)@$($srv.PrivAddressInVault))" Red; continue }
+        $srv._PrivAccountId = $acct.id
+        $srv._PrivSafe = $acct.safeName
         LogDebug "root for $($srv.Address): account id=$($acct.id) safe=$($acct.safeName)"
 
         if ($needSsh -and $sshReady) {
-            if ($DryRun) { LogWhatIf "retrieve root password for $($srv.Address) and open an SSH session as $($srv.RootUser)" ; continue }
+            if ($DryRun) { LogWhatIf "retrieve root password for $($srv.Address) and open an SSH session as $($srv.PrivUser)" ; continue }
             $pw = Get-CaSecret -AccountId $acct.id -Reason 'SSH stress test'
-            $srv._RootSecure = (ConvertTo-SecureString "$pw" -AsPlainText -Force)
-            $sess = New-SshToServer -Address $srv.Address -Port $srv.SshPort -RootUser $srv.RootUser -RootPassword $srv._RootSecure
+            $srv._PrivSecure = (ConvertTo-SecureString "$pw" -AsPlainText -Force)
+            $sess = New-SshToServer -Address $srv.Address -Port $srv.SshPort -PrivUser $srv.PrivUser -PrivPassword $srv._PrivSecure
             $SessionMap[$srv.Address] = $sess
             Log "  SSH session open to $($srv.Address) (session $($sess.SessionId))." Green
         }
@@ -670,10 +680,10 @@ try {
                 LogWhatIf "on $($primary.Address): useradd $name, install authorized_keys (public key)"
             }
             else {
-                [void](Invoke-Ssh $primSess "id -u $name >/dev/null 2>&1 || useradd -m -s $TestUserShell $name")
+                [void](Invoke-Ssh $primSess "id -u $name >/dev/null 2>&1 || $($script:Sudo)useradd -m -s $TestUserShell $name")
                 $userHome = "/home/$name"
                 Write-RemoteFile -Session $primSess -Path "$userHome/.ssh/authorized_keys" -Content ($kp.Pub + "`n") -Perms '600' -Owner "${name}:${name}"
-                [void](Invoke-Ssh $primSess "chmod 700 '$userHome/.ssh' && chown -R ${name}:${name} '$userHome/.ssh'")
+                [void](Invoke-Ssh $primSess "$($script:Sudo)chmod 700 '$userHome/.ssh' && $($script:Sudo)chown -R ${name}:${name} '$userHome/.ssh'")
             }
 
             # 2b) DEPENDENCY servers: drop the PRIVATE key under root's ~/.ssh
@@ -742,7 +752,7 @@ try {
                     DependencyType = 'SSH private key file'
                     OnServer       = $d.Address
                     KeyFilePath    = "$DepPrivKeyDir/$nm"
-                    LogonAccount   = "$($d.RootUser)@$($d.RootAddressInVault)"
+                    LogonAccount   = "$($d.PrivUser)@$($d.PrivAddressInVault)"
                 })
             }
         }
@@ -841,13 +851,13 @@ try {
         }
         elseif ($sshReady) {
             if ($CleanupMode -eq 'ByPrefix') {
-                [void](Invoke-Ssh $SessionMap[$primary.Address] "for u in `$(getent passwd | awk -F: '{print `$1}' | grep -E '^$AccountPrefix-'); do userdel -r `$u 2>/dev/null; done")
-                foreach ($d in $deps) { [void](Invoke-Ssh $SessionMap[$d.Address] "rm -f $DepPrivKeyDir/$AccountPrefix-*") }
+                [void](Invoke-Ssh $SessionMap[$primary.Address] "for u in `$(getent passwd | awk -F: '{print `$1}' | grep -E '^$AccountPrefix-'); do $($script:Sudo)userdel -r `$u 2>/dev/null; done")
+                foreach ($d in $deps) { [void](Invoke-Ssh $SessionMap[$d.Address] "$($script:Sudo)rm -f $DepPrivKeyDir/$AccountPrefix-*") }
             }
             else {
                 foreach ($name in $toDelete.Keys) {
-                    [void](Invoke-Ssh $SessionMap[$primary.Address] "userdel -r $name 2>/dev/null")
-                    foreach ($d in $deps) { [void](Invoke-Ssh $SessionMap[$d.Address] "rm -f '$DepPrivKeyDir/$name'") }
+                    [void](Invoke-Ssh $SessionMap[$primary.Address] "$($script:Sudo)userdel -r $name 2>/dev/null")
+                    foreach ($d in $deps) { [void](Invoke-Ssh $SessionMap[$d.Address] "$($script:Sudo)rm -f '$DepPrivKeyDir/$name'") }
                 }
             }
         }
